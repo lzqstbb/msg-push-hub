@@ -1,0 +1,6 @@
+-keep class com.vivo.push.** { *; }
+-keep class com.xiaomi.mipush.** { *; }
+-keep class com.huawei.hms.** { *; }
+-keep class com.hihonor.push.** { *; }
+-keep class com.heytap.msp.push.** { *; }
+-keep class com.meizu.cloud.pushsdk.** { *; }

@@ -1,0 +1,52 @@
+group 'com.flashinfo.push'
+version '0.1.0'
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+
+def defines = [:]
+(project.findProperty('dart-defines') ?: '').split(',').findAll { it }.each { encoded ->
+    def pair = new String(encoded.decodeBase64(), 'UTF-8').split('=', 2)
+    if (pair.length == 2) defines[pair[0]] = pair[1]
+}
+def vivo = defines.VIVO_APP_ID ?: project.findProperty('vivoPushId')
+def key = defines.VIVO_APP_KEY ?: project.findProperty('vivoPushKey')
+if (!!vivo != !!key) throw new GradleException('VIVO_APP_ID and VIVO_APP_KEY must be supplied together')
+
+android {
+    namespace 'com.flashinfo.push'
+    compileSdk 35
+    defaultConfig {
+        minSdk 24
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    if (vivo) {
+        sourceSets.main.java.srcDir 'src/vivo/java'
+        sourceSets.main.manifest.srcFile 'src/vivo/AndroidManifest.xml'
+    }
+}
+
+dependencies {
+    if (vivo) implementation 'com.umeng.umsdk:vivo-push:4.1.7.0'
+    if (project.hasProperty('hmsPushVersion')) implementation "com.huawei.hms:push:${project.property('hmsPushVersion')}"
+    // Optional SDKs must resolve from the host's Maven repositories, never local files.
+    ['xiaomiPushArtifact', 'honorPushArtifact', 'oppoPushArtifact', 'meizuPushArtifact'].each { name ->
+        def coordinate = project.findProperty(name)?.toString()
+        if (coordinate) {
+            if (!(coordinate ==~ /[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+/)) {
+                throw new GradleException("${name} must be a fixed group:artifact:version Maven coordinate")
+            }
+            implementation coordinate
+        }
+    }
+}
+
+['miPushSdk', 'pushSdkDir'].each { name ->
+    if (project.hasProperty(name)) {
+        throw new GradleException("${name} is no longer supported; configure a remote Maven artifact instead")
+    }
+}
