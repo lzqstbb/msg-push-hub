@@ -13,13 +13,19 @@ class RemotePush with WidgetsBindingObserver {
   static final instance = RemotePush._();
   static const url = String.fromEnvironment('PUSH_BASE_URL');
   static const _native = MethodChannel('flashinfo/remote_push');
-  final _http = Dio(BaseOptions(connectTimeout: const Duration(seconds: 6), receiveTimeout: const Duration(seconds: 8), followRedirects: false));
-  RemotePush._();
+  final Dio _http;
+  RemotePush._() : _http = Dio(BaseOptions(connectTimeout: const Duration(seconds: 6), receiveTimeout: const Duration(seconds: 8), followRedirects: false));
+  @visibleForTesting
+  RemotePush.forTesting(this._http);
   final status = ValueNotifier(PushStatus.disabled);
   final enabled = ValueNotifier(false);
   final _opened = <String>{};
   int _revision = 0;
   Timer? _timer;
+  Timer? _registrationRetry;
+  int _retryIndex = 0;
+  static const _androidVendors = {'xiaomi', 'oppo', 'honor'};
+  static const _retrySeconds = [5, 20, 60];
   Future<void> _pending = Future.value();
   Future<String> Function()? _token;
   Future<void> Function(PushData)? _open;
@@ -63,6 +69,7 @@ class RemotePush with WidgetsBindingObserver {
     if (!configured) return;
     _revision++;
     _timer?.cancel();
+    _resetRetry();
     WidgetsBinding.instance.removeObserver(this);
     _native.setMethodCallHandler(null);
     _token = null;
@@ -72,6 +79,20 @@ class RemotePush with WidgetsBindingObserver {
     final proof = _proof;
     _proof = null;
     if (proof != null) _queue(() => _unbind(proof));
+  }
+
+  void _resetRetry() {
+    _registrationRetry?.cancel();
+    _retryIndex = 0;
+  }
+
+  void _retryRegistration(int revision, String vendor) {
+    if (revision != _revision || _registrationRetry?.isActive == true || _retryIndex >= _retrySeconds.length) return;
+    final seconds = _retrySeconds[_retryIndex++];
+    debugPrint('RemotePush stage=register vendor=$vendor retrySeconds=$seconds');
+    _registrationRetry = Timer(Duration(seconds: seconds), () {
+      if (revision == _revision) refresh();
+    });
   }
 
   Future<void> _unbind(PushData proof, [int attempt = 0]) async {
@@ -90,10 +111,8 @@ class RemotePush with WidgetsBindingObserver {
   void _queue(Future<void> Function() action) {
     _pending = _pending.then((_) => action()).catchError((Object error) {
       if (status.value == PushStatus.binding) status.value = PushStatus.failed;
-      if (kDebugMode) {
-        final reason = error is DioException ? '${error.type} HTTP ${error.response?.statusCode}' : error.runtimeType;
-        debugPrint('Push synchronization failed: $reason');
-      }
+      final reason = error is DioException ? '${error.type.name} http=${error.response?.statusCode}' : error.runtimeType;
+      debugPrint('RemotePush stage=sync result=failed reason=$reason');
     });
   }
 
@@ -143,45 +162,76 @@ class RemotePush with WidgetsBindingObserver {
         for (final k in ['installation', 'secret', 'generation']) k: state[k],
       };
       final token = state['token'] as String? ?? '';
+      final vendor = state['vendor'] as String? ?? '';
+      final androidVendor = _androidVendors.contains(vendor);
+      final id = state['notice'] as String? ?? '';
+      if (androidVendor && state['allowed'] == true && proof['generation'] != '0') {
+        // Keep logout revocation possible even when the first SDK call after cold start times out.
+        _proof ??= proof;
+      }
       if (token.isEmpty) {
         status.value = state['allowed'] != true
             ? PushStatus.permissionDenied
             : state['reason'] != null
-            ? PushStatus.sdkError
-            : PushStatus.awaitingToken;
-        if (kDebugMode) debugPrint('Push registration: ${state['reason'] ?? 'no token'}, allowed=${state['allowed']}');
-        // A transient SDK timeout must not revoke a previously authorized registration.
-        if (state['allowed'] == true && state['vendor'] == 'vivo') return;
+                ? PushStatus.sdkError
+                : PushStatus.awaitingToken;
+        if (state['allowed'] == true && (androidVendor || vendor == 'vivo')) {
+          // A slow SDK must not disable the previous registration and invalidate pending clicks.
+          if (androidVendor && !const {'unsupported', 'missing_config'}.contains(state['reason'])) {
+            _retryRegistration(rev, vendor);
+          }
+          if (androidVendor && _proof != null) await _dispatchClick(id, _proof!, rev, vendor);
+          return;
+        }
+        _resetRetry();
         enabled.value = false;
         if (proof['generation'] != '0') await _http.post('$url/v1/unbind', data: proof);
         return;
       }
       status.value = PushStatus.binding;
-      final result = await _request('bind', {...proof, 'token': token, 'vendor': state['vendor'], 'enabled': state['allowed'] == true});
+      late final PushData result;
+      try {
+        result = await _request('bind', {...proof, 'token': token, 'vendor': vendor, 'enabled': state['allowed'] == true});
+      } catch (_) {
+        if (androidVendor && rev == _revision) {
+          debugPrint('RemotePush stage=bind vendor=$vendor result=failed');
+          _retryRegistration(rev, vendor);
+        }
+        rethrow;
+      }
+      if (rev != _revision) return;
+      _resetRetry();
       proof['generation'] = result['generation'];
       _proof = proof;
       enabled.value = result['enabled'] == true;
       status.value = enabled.value ? PushStatus.bound : PushStatus.excluded;
-      if (kDebugMode) debugPrint('Push bind: vendor=${state['vendor']}, enabled=${enabled.value}');
+      if (androidVendor || kDebugMode) debugPrint('RemotePush stage=bind vendor=$vendor result=${status.value.name}');
       await _native.invokeMethod<void>('save', {'generation': proof['generation']});
       if (rev != _revision) return;
-      final id = state['notice'] as String? ?? '';
-      if (id.isEmpty) return;
-      if (!_opened.contains(id)) {
-        try {
-          final route = await _request('receipt', {...proof, 'action': 'clicked', 'id': id});
-          await WidgetsBinding.instance.endOfFrame;
-          if (rev != _revision) return;
-          await _open!(route);
-          if (_opened.length >= 128) _opened.remove(_opened.first);
-          _opened.add(id);
-          if (!(route['kind'] as String).startsWith('chat.')) await read(id);
-        } on DioException catch (error) {
-          if (error.response?.statusCode != 404) rethrow;
-        }
-      }
-      await _native.invokeMethod<void>('save', {'notice': id});
+      await _dispatchClick(id, proof, rev, vendor);
     });
+  }
+
+  Future<void> _dispatchClick(String id, PushData proof, int rev, String vendor) async {
+    final androidVendor = _androidVendors.contains(vendor);
+    if (id.isEmpty) return;
+    if (!_opened.contains(id)) {
+      try {
+        final route = await _request('receipt', {...proof, 'action': 'clicked', 'id': id});
+        await WidgetsBinding.instance.endOfFrame;
+        if (rev != _revision) return;
+        await _open!(route);
+        if (rev != _revision) return;
+        if (androidVendor) debugPrint('RemotePush stage=click vendor=$vendor result=dispatched kind=${route['kind']}');
+        if (_opened.length >= 128) _opened.remove(_opened.first);
+        _opened.add(id);
+        if (!(route['kind'] as String).startsWith('chat.')) await read(id);
+      } on DioException catch (error) {
+        if (error.response?.statusCode != 404) rethrow;
+        if (androidVendor) debugPrint('RemotePush stage=click vendor=$vendor result=not_found');
+      }
+    }
+    if (rev == _revision) await _native.invokeMethod<void>('save', {'notice': id});
   }
 
   Future<PushData> inbox([String? cursor]) => _request('inbox${cursor == null ? '' : '?before=$cursor'}');

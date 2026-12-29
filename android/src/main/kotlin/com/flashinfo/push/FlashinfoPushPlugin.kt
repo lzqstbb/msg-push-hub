@@ -7,7 +7,8 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.PluginRegistry
 
-class FlashinfoPushPlugin : FlutterPlugin, ActivityAware, PluginRegistry.NewIntentListener {
+class FlashinfoPushPlugin : FlutterPlugin, ActivityAware, PluginRegistry.NewIntentListener,
+    PluginRegistry.RequestPermissionsResultListener {
     private lateinit var messenger: BinaryMessenger
     private var binding: ActivityPluginBinding? = null
     private var push: RemotePush? = null
@@ -20,6 +21,13 @@ class FlashinfoPushPlugin : FlutterPlugin, ActivityAware, PluginRegistry.NewInte
         binding = activity
         push = RemotePush(activity.activity, messenger)
         activity.addOnNewIntentListener(this)
+        activity.addRequestPermissionsResultListener(this)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray): Boolean {
+        if (requestCode != RemotePush.PERMISSION_REQUEST) return false
+        push?.permissionChanged()
+        return true
     }
 
     override fun onNewIntent(intent: Intent): Boolean {
@@ -29,6 +37,7 @@ class FlashinfoPushPlugin : FlutterPlugin, ActivityAware, PluginRegistry.NewInte
 
     override fun onDetachedFromActivity() {
         binding?.removeOnNewIntentListener(this)
+        binding?.removeRequestPermissionsResultListener(this)
         binding = null
         push?.detach()
         push = null
