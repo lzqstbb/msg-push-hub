@@ -2,6 +2,7 @@ package com.flashinfo.push
 
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import io.flutter.plugin.common.MethodCall
 import java.lang.reflect.Proxy
 import java.util.concurrent.ArrayBlockingQueue
@@ -11,19 +12,32 @@ internal class PushProviders {
     @Volatile private var vivoActivated = false
 
     fun registerDevice(app: Context, call: MethodCall, data: MutableMap<String, Any>) {
-        val brand = Build.MANUFACTURER.lowercase()
+        val brand = Build.MANUFACTURER.trim().lowercase()
         val vendor = when (brand) {
             "oppo", "realme", "oneplus" -> "oppo"
+            "xiaomi", "redmi", "poco" -> "xiaomi"
             "vivo", "iqoo" -> "vivo"
             "meizu", "honor" -> brand
             else -> ""
         }
-        if (vendor.isNotEmpty() && !call.argument<String>(vendor).isNullOrEmpty()) {
+        if (vendor in listOf("xiaomi", "honor", "oppo")) {
             data["vendor"] = vendor
-            data["token"] = register(app, vendor, call.arguments as Map<*, *>)
+            val required = when (vendor) {
+                "xiaomi" -> listOf("xiaomi", "xiaomiKey")
+                "oppo" -> listOf("oppo", "oppoSecret")
+                else -> listOf("honor")
+            }
+            if (required.any { call.argument<String>(it).isNullOrBlank() }) {
+                data["reason"] = "missing_config"
+                return
+            }
+            data["token"] = register(app, vendor, call.arguments as Map<*, *>, data)
+        } else if (vendor.isNotEmpty() && !call.argument<String>(vendor).isNullOrEmpty()) {
+            data["vendor"] = vendor
+            data["token"] = register(app, vendor, call.arguments as Map<*, *>, data)
         } else if (vendor == "vivo") {
             data["reason"] = "VIVO_APP_ID missing"
-        } else if (brand == "huawei" || brand == "honor") {
+        } else if (brand == "huawei") {
             val id = call.argument<String>("huawei") ?: ""
             if (id.isNotEmpty()) {
                 val cls = Class.forName("com.huawei.hms.aaid.HmsInstanceId")
@@ -32,19 +46,10 @@ internal class PushProviders {
                 data["vendor"] = "huawei"
                 data["token"] = token as String
             }
-        } else if (brand in listOf("xiaomi", "redmi", "poco")) {
-            val id = call.argument<String>("xiaomi") ?: ""
-            val key = call.argument<String>("xiaomiKey") ?: ""
-            if (id.isNotEmpty() && key.isNotEmpty()) {
-                val cls = Class.forName("com.xiaomi.mipush.sdk.MiPushClient")
-                cls.getMethod("registerPush", Context::class.java, String::class.java, String::class.java).invoke(null, app, id, key)
-                data["vendor"] = "xiaomi"
-                data["token"] = cls.getMethod("getRegId", Context::class.java).invoke(null, app) as String
-            }
         }
     }
 
-    private fun register(app: Context, vendor: String, options: Map<*, *>): String {
+    private fun register(app: Context, vendor: String, options: Map<*, *>, data: MutableMap<String, Any>): String {
         val queue = ArrayBlockingQueue<String>(1)
         val activation = ArrayBlockingQueue<Int>(1)
         fun callback(type: Class<*>, success: String, index: Int): Any =
@@ -58,7 +63,15 @@ internal class PushProviders {
                             activation.offer(args?.firstOrNull() as? Int ?: -1)
                         }
                         if (vendor == "vivo" && method.name == "onFail") queue.offer("")
-                        if (method.name == success) (args?.getOrNull(index) as? String)?.let { queue.offer(it) }
+                        val failure = (vendor == "honor" && method.name == "onFailure") ||
+                            (vendor == "oppo" && method.name == "onRegister" && args?.firstOrNull() != 0)
+                        if (failure) {
+                            val code = args?.firstOrNull() as? Number ?: -1
+                            Log.w("RemotePush", "stage=callback vendor=$vendor result=failed code=$code")
+                            queue.offer("")
+                        } else if (method.name == success && method.name != "onStateChanged") {
+                            queue.offer((args?.getOrNull(index) as? String).orEmpty())
+                        }
                         null
                     }
                 }
@@ -66,6 +79,12 @@ internal class PushProviders {
         val ctx = Context::class.java
         val str = String::class.java
         when (vendor) {
+            "xiaomi" -> {
+                val cls = Class.forName("com.xiaomi.mipush.sdk.MiPushClient")
+                cls.getMethod("registerPush", ctx, str, str).invoke(null, app, options["xiaomi"], options["xiaomiKey"])
+                // First registration is asynchronous. The receiver requests a refresh once it completes.
+                return (cls.getMethod("getRegId", ctx).invoke(null, app) as? String).orEmpty()
+            }
             "honor" -> {
                 val cls = Class.forName("com.hihonor.push.sdk.HonorPushClient")
                 val client = cls.getMethod("getInstance").invoke(null)
@@ -76,6 +95,11 @@ internal class PushProviders {
             "oppo" -> {
                 val cls = Class.forName("com.heytap.msp.push.HeytapPushManager")
                 cls.getMethod("init", ctx, Boolean::class.javaPrimitiveType).invoke(null, app, false)
+                if (cls.getMethod("isSupportPush", ctx).invoke(null, app) != true) {
+                    data["reason"] = "unsupported"
+                    return ""
+                }
+                (cls.getMethod("getRegisterID").invoke(null) as? String)?.takeIf { it.isNotBlank() }?.let { return it }
                 val method = cls.methods.first { it.name == "register" && it.parameterCount == 4 }
                 method.invoke(null, app, options["oppo"], options["oppoSecret"], callback(method.parameterTypes[3], "onRegister", 1))
             }
@@ -110,7 +134,11 @@ internal class PushProviders {
                 return cls.getMethod("getPushId", ctx).invoke(null, app) as? String ?: ""
             }
         }
-        return queue.poll(6, TimeUnit.SECONDS) ?: ""
+        val token = queue.poll(6, TimeUnit.SECONDS)
+        if (vendor == "honor" || vendor == "oppo") {
+            if (token.isNullOrBlank()) data["reason"] = if (token == null) "timeout" else "callback_failed"
+        }
+        return token.orEmpty()
     }
 
 }
