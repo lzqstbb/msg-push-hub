@@ -59,7 +59,8 @@ void main() {
       final http = Dio();
       http.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
         calls.add(options.uri.pathSegments.last);
-        handler.resolve(Response(requestOptions: options, statusCode: 200, data: {'generation': '2', 'enabled': true}));
+        handler.resolve(
+            Response(requestOptions: options, statusCode: 200, data: {'generation': '2', 'enabled': true, if (vendor == 'xiaomi') 'chatEnabled': false}));
       }));
       final push = RemotePush.forTesting(http);
       // Dio runs interceptors in separate event-loop turns.
@@ -88,6 +89,7 @@ void main() {
       push.start(() async => 'test', (_) async {});
       await settleNetwork();
       expect(push.enabled.value, true);
+      expect(push.chatEnabled, vendor != 'xiaomi');
       ready = false;
       push.refresh();
       await tester.pump();

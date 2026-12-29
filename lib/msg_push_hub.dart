@@ -19,6 +19,8 @@ class RemotePush with WidgetsBindingObserver {
   RemotePush.forTesting(this._http);
   final status = ValueNotifier(PushStatus.disabled);
   final enabled = ValueNotifier(false);
+  bool _chatAvailable = true;
+  bool get chatEnabled => enabled.value && _chatAvailable;
   final _opened = <String>{};
   int _revision = 0;
   Timer? _timer;
@@ -75,6 +77,7 @@ class RemotePush with WidgetsBindingObserver {
     _token = null;
     _open = null;
     status.value = PushStatus.disabled;
+    _chatAvailable = true;
     enabled.value = false;
     final proof = _proof;
     _proof = null;
@@ -203,9 +206,10 @@ class RemotePush with WidgetsBindingObserver {
       _resetRetry();
       proof['generation'] = result['generation'];
       _proof = proof;
+      _chatAvailable = result['chatEnabled'] != false;
       enabled.value = result['enabled'] == true;
       status.value = enabled.value ? PushStatus.bound : PushStatus.excluded;
-      if (androidVendor || kDebugMode) debugPrint('RemotePush stage=bind vendor=$vendor result=${status.value.name}');
+      if (androidVendor || kDebugMode) debugPrint('RemotePush stage=bind vendor=$vendor result=${status.value.name} chat=$chatEnabled');
       await _native.invokeMethod<void>('save', {'generation': proof['generation']});
       if (rev != _revision) return;
       await _dispatchClick(id, proof, rev, vendor);
