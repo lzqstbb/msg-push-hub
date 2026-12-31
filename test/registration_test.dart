@@ -1,3 +1,5 @@
+import 'dart:ui' show AppLifecycleState;
+
 import 'package:dio/dio.dart';
 import 'package:msg_push_hub/msg_push_hub.dart';
 import 'package:flutter/services.dart';
@@ -5,6 +7,34 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets('foreground lease renews and releases on background', (tester) async {
+    const channel = MethodChannel('flashinfo/remote_push');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final http = Dio();
+    final states = <bool>[];
+    http.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      if (options.path.endsWith('/presence')) states.add(options.data['foreground'] as bool);
+      handler.resolve(Response(requestOptions: options, statusCode: 200, data: {'enabled': true, 'generation': '7'}));
+    }));
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'save') return null;
+      return {'vendor': 'oppo', 'allowed': true, 'installation': 'install', 'secret': 'proof', 'generation': '7', 'token': 'test-token'};
+    });
+    final push = RemotePush.forTesting(http);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    push.start(() async => 'test', (_) async {}, suppressInForeground: true);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 20));
+    push.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 50));
+    push.stop();
+    await tester.pump();
+    await tester.pump(Duration.zero);
+    messenger.setMockMethodCallHandler(channel, null);
+    http.close();
+    expect(states, [true, true, false]);
+  }, skip: RemotePush.url.isEmpty);
   testWidgets('cold click during SDK timeout requires an authorized receipt and opens only once', (tester) async {
     const channel = MethodChannel('flashinfo/remote_push');
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

@@ -24,6 +24,10 @@ class RemotePush with WidgetsBindingObserver {
   final _opened = <String>{};
   int _revision = 0;
   Timer? _timer;
+  Timer? _presenceTimer;
+  bool _suppressInForeground = false;
+  bool _foreground = false;
+  int _presenceVersion = 0;
   Timer? _registrationRetry;
   int _retryIndex = 0;
   static const _androidVendors = {'xiaomi', 'oppo', 'honor'};
@@ -39,7 +43,7 @@ class RemotePush with WidgetsBindingObserver {
         [TargetPlatform.android, TargetPlatform.iOS].contains(defaultTargetPlatform);
   }
 
-  void start(Future<String> Function() token, Future<void> Function(PushData) open) {
+  void start(Future<String> Function() token, Future<void> Function(PushData) open, {bool suppressInForeground = false}) {
     if (!configured) {
       if (kDebugMode) debugPrint('Push disabled: check PUSH_BASE_URL and platform');
       return;
@@ -47,6 +51,8 @@ class RemotePush with WidgetsBindingObserver {
     stop();
     _token = token;
     _open = open;
+    _suppressInForeground = suppressInForeground;
+    _foreground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     _native.setMethodCallHandler((call) async {
       final proof = _proof;
@@ -64,13 +70,43 @@ class RemotePush with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.inactive) {
+      final foreground = state == AppLifecycleState.resumed;
+      if (_foreground != foreground) {
+        _foreground = foreground;
+        _syncPresence();
+      }
+    }
     if (state == AppLifecycleState.resumed) refresh();
+  }
+
+  void _syncPresence() {
+    _presenceTimer?.cancel();
+    if (!_suppressInForeground || !enabled.value || _proof == null) return;
+    unawaited(_reportPresence());
+    if (_foreground) {
+      _presenceTimer = Timer.periodic(const Duration(seconds: 20), (_) => unawaited(_reportPresence()));
+    }
+  }
+
+  Future<void> _reportPresence() async {
+    final proof = _proof;
+    if (proof == null || !enabled.value) return;
+    final now = DateTime.now().microsecondsSinceEpoch;
+    _presenceVersion = now > _presenceVersion ? now : _presenceVersion + 1;
+    try {
+      await _http.post('$url/v1/presence', data: {...proof, 'foreground': _foreground, 'version': _presenceVersion});
+    } on DioException {
+      // The server expires the foreground lease if the OS suspends the app.
+    }
   }
 
   void stop() {
     if (!configured) return;
     _revision++;
     _timer?.cancel();
+    _presenceTimer?.cancel();
+    _suppressInForeground = false;
     _resetRetry();
     WidgetsBinding.instance.removeObserver(this);
     _native.setMethodCallHandler(null);
@@ -208,6 +244,7 @@ class RemotePush with WidgetsBindingObserver {
       _proof = proof;
       _chatAvailable = result['chatEnabled'] != false;
       enabled.value = result['enabled'] == true;
+      _syncPresence();
       status.value = enabled.value ? PushStatus.bound : PushStatus.excluded;
       if (androidVendor || kDebugMode) debugPrint('RemotePush stage=bind vendor=$vendor result=${status.value.name} chat=$chatEnabled');
       await _native.invokeMethod<void>('save', {'generation': proof['generation']});
